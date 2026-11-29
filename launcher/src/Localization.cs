@@ -1,11 +1,11 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 
 public static class Localization
 {
-    public static readonly string[] LanguageCodes = new[] { "es", "en", "de", "pt", "fr", "zh", "ja", "ko", "hi", "ar" };
-    public static readonly string[] LanguageNames = new[] { "Español", "English", "Deutsch", "Português", "Français", "中文 (Mandarin)", "日本語", "한국어", "हिन्दी", "العربية" };
+    public static readonly string[] LanguageCodes = new[] { "en", "es", "de", "pt", "fr", "zh", "ja", "ko", "hi", "ar" };
+    public static readonly string[] LanguageNames = new[] { "English", "Español", "Deutsch", "Português", "Français", "中文 (Mandarin)", "日本語", "한국어", "हिन्दी", "العربية" };
 
     public static readonly Dictionary<string, Dictionary<string, string>> Strings = new Dictionary<string, Dictionary<string, string>>
     {
@@ -648,8 +648,9 @@ public static class Localization
         },
     };
 
-    public static string T(string key, string lang = "es")
+    public static string T(string key, string lang = "en")
     {
+        if (string.IsNullOrEmpty(lang) || lang == "es") lang = "en";
         if (string.IsNullOrEmpty(key)) return "";
         if (Strings.TryGetValue(key, out var dict))
         {
@@ -667,7 +668,7 @@ public static class Localization
     {
         try {
             switch(code) {
-                case "es": return new CultureInfo("es-ES");
+                case "es": return new CultureInfo("en-US");
                 case "en": return new CultureInfo("en-US");
                 case "de": return new CultureInfo("de-DE");
                 case "pt": return new CultureInfo("pt-PT");
@@ -677,16 +678,18 @@ public static class Localization
                 case "ko": return new CultureInfo("ko-KR");
                 case "hi": return new CultureInfo("hi-IN");
                 case "ar": return new CultureInfo("ar-SA");
-                default: return CultureInfo.CurrentCulture;
+                default: return new CultureInfo("en-US");
             }
         } catch {
-            return CultureInfo.CurrentCulture;
+            return new CultureInfo("en-US");
         }
     }
 
     public static string FormatDate(DateTime dt, string code)
     {
+        code = "en";
+code = "en";
         var ci = GetCulture(code);
-        return dt.ToString("ddd, MMM d · h:mm tt", ci);
+        return dt.ToString("ddd, MMM d · HH:mm", ci);
     }
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 public sealed class LauncherSettings
 {
     [JsonPropertyName("lang")]
-    public string Lang { get; set; } = "es";
+    public string Lang { get; set; } = "en";
 
     [JsonPropertyName("sound")]
     public bool Sound { get; set; } = true;
@@ -149,3 +149,4 @@ public static class SettingsStore
         return s;
     }
 }
+

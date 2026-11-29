@@ -46,7 +46,7 @@ public sealed class QuietHome : NUIApplication
  Animation pageAnimation;
  bool fontLoaded;
  Tizen.NUI.Timer clockTimer;
- int page, selected, area=1, lastSource=13;
+ int page, selected, area=1, lastSource=14;
  string editing="";
  long buildMilliseconds;
  int currentVolume, currentMute;
@@ -62,17 +62,17 @@ public sealed class QuietHome : NUIApplication
 
  static readonly string[] LanguageCodes = Localization.LanguageCodes;
  static readonly string[] LanguageNames = Localization.LanguageNames;
- string CurrentLangCode => (currentLang >= 0 && currentLang < LanguageCodes.Length) ? LanguageCodes[currentLang] : "es";
+ string CurrentLangCode => (currentLang >= 0 && currentLang < LanguageCodes.Length) ? LanguageCodes[currentLang] : "en";
  int currentLang = 0;
 
- string[] hdmiNames = new[] { "PlayStation 4 / PC", "Nintendo Switch", "HDMI 3" };
- string[] hdmiDescs = new[] { "Console or PC · HDMI 1", "Game console · HDMI 2", "External device · HDMI 3" };
+ string[] hdmiNames = new[] { "PlayStation 4 / PC", "Amazon Fire TV", "HDMI 3" };
+ string[] hdmiDescs = new[] { "Console or PC · HDMI 1", "Streaming device · HDMI 2", "External device · HDMI 3" };
 
  static readonly (string name, string presetKey, string heroAsset)[] HdmiPresets = new[] {
-  ("PlayStation 4 / PC", "preset_console_pc", "feature-ps4.png"),
-  ("PlayStation 5", "preset_game_console", "feature-ps5.svg"),
-  ("Nintendo Switch", "preset_game_console", "feature-switch-hero.svg"),
-  ("Xbox Series X / S", "preset_game_console", "feature-xbox.svg"),
+  ("PlayStation 4 / PC", "preset_streaming", "feature-ps4.png"),
+  ("PlayStation 5", "preset_streaming", "feature-ps5.svg"),
+  ("Amazon Fire TV", "preset_streaming", "feature-tvbox.svg"),
+  ("Xbox Series X / S", "preset_streaming", "feature-xbox.svg"),
   ("Gaming PC", "preset_pc", "feature-pc.svg"),
   ("Chromecast / Fire TV", "preset_streaming", "feature-tvbox.svg"),
   ("Blu-ray / DVD", "preset_player", "feature-bluray.svg"),
@@ -152,8 +152,8 @@ public sealed class QuietHome : NUIApplication
     ShowError("Apps error: " + ex2.Message);
    }
   }
-  Window.Default.BackgroundColor=bg;
-  Window.Default.Title="Opt-quiet-tizen";Window.Default.KeyEvent+=OnKey;
+  Window.Instance.BackgroundColor=bg;
+  Window.Instance.Title="Opt-quiet-tizen";Window.Instance.KeyEvent+=OnKey;
   PreloadArtwork();
   RefreshSource();selected=SourceIndex();BuildPage();
   clockTimer=new Tizen.NUI.Timer(30000);
@@ -191,7 +191,7 @@ public sealed class QuietHome : NUIApplication
  {
   try{
    var cfg = new LauncherSettings {
-    Lang = (currentLang >= 0 && currentLang < LanguageCodes.Length) ? LanguageCodes[currentLang] : "es",
+    Lang = (currentLang >= 0 && currentLang < LanguageCodes.Length) ? LanguageCodes[currentLang] : "en",
     Sound = soundEnabled,
     Animations = animationsEnabled,
     DarkMode = darkMode,
@@ -213,9 +213,11 @@ public sealed class QuietHome : NUIApplication
  {
   base.OnResume();
   try{
-   Window.Default.Raise();
+   Window.Instance.Raise();
    clockTimer?.Start();
    RefreshSource();
+   StartCecWatcher();
+   StartAutoReturn();
    CancelLongPress();
    longPressTriggered=false;
    waitingForLongPress=false;
@@ -266,6 +268,8 @@ public sealed class QuietHome : NUIApplication
    lastKey="";
    lastKeyAt=0;
    clockTimer?.Stop();
+   StopCecWatcher();
+   StopAutoReturn();
    WriteState("paused");
   }catch(Exception ex){
    DebugLog.Error("Lifecycle", "OnPause exception", ex);
@@ -308,11 +312,122 @@ public sealed class QuietHome : NUIApplication
   WriteState(activity);
  }
 
- void RefreshSource(){try{int n;if(NativeCapabilities.GetVconfInt("memory/system/source_type",out n)&&n>=13&&n<=16)lastSource=n;}catch(Exception ex){DebugLog.Warn("Source", "RefreshSource failed", ex);}}
- int SourceIndex(){return lastSource==14?1:lastSource==15?2:0;}
+     // --- HDMI-CEC one-touch-play watcher ---
+    // Panel source_type values: 13=HDMI1, 14=HDMI2 (Fire TV here), 15=HDMI3, 16=HDMI4.
+    // When an external device asserts itself as active source (e.g. pressing Home on
+    // the Fire TV remote) hdmicec-service updates memory/system/source_type. We poll
+    // it while the launcher is in the foreground and bring that HDMI input forward.
+    Tizen.NUI.Timer cecPollTimer;
+    int cecLastSource = -999;
+    int cecCooldownTicks = 0;
+    static bool IsHdmiSource(int s){ return s >= 13 && s <= 16; }
+    void BringSourceForeground(int source){
+        try{
+            lastSource = source;
+            NativeCapabilities.SwitchHdmiSource(source);
+            try{
+                var p = new System.Diagnostics.Process();
+                p.StartInfo.FileName = "app_launcher";
+                p.StartInfo.Arguments = "-u 5001 -s org.tizen.tv-viewer";
+                p.StartInfo.UseShellExecute = false;
+                p.StartInfo.CreateNoWindow = true;
+                p.Start();
+            }catch{}
+            WriteState("cec_switch:" + source);
+        }catch(Exception ex){ DebugLog.Warn("CEC", "BringSourceForeground failed for " + source, ex); }
+    }
+    void StartCecWatcher(){
+        try{
+            int cur;
+            cecLastSource = NativeCapabilities.GetVconfInt("memory/system/source_type", out cur) ? cur : -999;
+            // Ignore the source we resumed on for a moment so returning to the launcher
+            // from an HDMI input does not immediately bounce straight back to it.
+            cecCooldownTicks = 3;
+            if(cecPollTimer == null){
+                cecPollTimer = new Tizen.NUI.Timer(350);
+                cecPollTimer.Tick += (s, e) => {
+                    try{
+                        int now;
+                        if(NativeCapabilities.GetVconfInt("memory/system/source_type", out now)){
+                            if(cecCooldownTicks > 0){
+                                cecCooldownTicks--;
+                                cecLastSource = now;
+                                return true;
+                            }
+                            if(now != cecLastSource){
+                                cecLastSource = now;
+                                if(IsHdmiSource(now)) BringSourceForeground(now);
+                            }
+                        }
+                    }catch{}
+                    return true;
+                };
+            }
+            cecPollTimer.Start();
+            WriteState("cec_watch_start:" + cecLastSource);
+        }catch(Exception ex){ DebugLog.Warn("CEC", "StartCecWatcher failed", ex); }
+    }
+    void StopCecWatcher(){ try{ cecPollTimer?.Stop(); }catch{} }
+    // --- Auto-Rueckkehr (Nachbau des Samsung-Smart-Hub "AutoHide") ---
+    // Wird Quiet Home ueber einer laufenden HDMI-Quelle geoeffnet (z.B. Fire TV),
+    // bekommt der TV von der Fire-TV-Fernbedienung nichts mit. Wie der Samsung-
+    // Launcher kehren wir nach kurzer Inaktivitaet der Samsung-Fernbedienung
+    // automatisch zur Quelle zurueck. Jede Samsung-Taste startet den Timer neu.
+    const int AutoReturnMs = 5000;
+    Tizen.NUI.Timer autoReturnTimer;
+    int autoReturnSource = -1;
+    void StartAutoReturn(){
+        try{
+            int st;
+            autoReturnSource = (NativeCapabilities.GetVconfInt("memory/system/source_type", out st) && IsHdmiSource(st)) ? st : -1;
+            if(autoReturnSource < 0){ WriteState("auto_return_off"); return; }
+            if(autoReturnTimer == null){
+                autoReturnTimer = new Tizen.NUI.Timer(AutoReturnMs);
+                autoReturnTimer.Tick += (s, e) => {
+                    try{
+                        if(autoReturnSource >= 0 && modalOverlay == null && debugOverlay == null){
+                            WriteState("auto_return:" + autoReturnSource);
+                            SelectSource(autoReturnSource);
+                        }
+                    }catch(Exception ex){ DebugLog.Warn("AutoReturn", "tick failed", ex); }
+                    return false;
+                };
+            }
+            autoReturnTimer.Stop();
+            autoReturnTimer.Start();
+            WriteState("auto_return_armed:" + autoReturnSource);
+        }catch(Exception ex){ DebugLog.Warn("AutoReturn", "start failed", ex); }
+    }
+    void RestartAutoReturn(){ try{ if(autoReturnSource >= 0 && autoReturnTimer != null){ autoReturnTimer.Stop(); autoReturnTimer.Start(); } }catch{} }
+    void StopAutoReturn(){ try{ autoReturnTimer?.Stop(); autoReturnSource = -1; }catch{} }
 
- int ScreenWidth => (Window.Default.WindowSize.Width > 0) ? Window.Default.WindowSize.Width : 1920;
- int ScreenHeight => (Window.Default.WindowSize.Height > 0) ? Window.Default.WindowSize.Height : 1080;
+    void ClaimCecActiveSource(){
+        System.Threading.Tasks.Task.Run(() => {
+            try{
+                System.Threading.Thread.Sleep(800);
+                var p = new System.Diagnostics.Process();
+                p.StartInfo.FileName = "gdbus";
+                p.StartInfo.Arguments = "call --timeout 3 --system --dest org.tizen.tv.hdmicec --object-path /org/tizen/tv/hdmicec --method org.tizen.tv.HdmiCec.SetActiveSource";
+                p.StartInfo.UseShellExecute = false;
+                p.StartInfo.RedirectStandardOutput = true;
+                p.StartInfo.RedirectStandardError = true;
+                p.StartInfo.CreateNoWindow = true;
+                p.Start();
+                var so = p.StandardOutput.ReadToEndAsync();
+                var se = p.StandardError.ReadToEndAsync();
+                bool done = p.WaitForExit(8000);
+                string o = ((so.IsCompleted ? so.Result : "") + " " + (se.IsCompleted ? se.Result : "")).Trim();
+                if(!done){ try{ p.Kill(); }catch{} }
+                DebugLog.Info("CEC", "SetActiveSource done=" + done + " exit=" + (done ? p.ExitCode.ToString() : "-") + " out=" + o);
+            }catch(Exception ex){ DebugLog.Warn("CEC", "SetActiveSource failed", ex); }
+        });
+    }
+
+    void RefreshSource(){try{int n;if(NativeCapabilities.GetVconfInt("memory/system/source_type",out n)&&n>=13&&n<=16)lastSource=n;}catch(Exception ex){DebugLog.Warn("Source", "RefreshSource failed", ex);}}
+ int SourceIndex(){return 0;}
+
+ int ScreenWidth => (Window.Instance.WindowSize.Width > 0) ? Window.Instance.WindowSize.Width : 1920;
+ int ScreenHeight => (Window.Instance.WindowSize.Height > 0) ? Window.Instance.WindowSize.Height : 1080;
  float ScaleX => ScreenWidth / 1920f;
  float ScaleY => ScreenHeight / 1080f;
  float ScaleFont => Math.Min(ScaleX, ScaleY);
@@ -321,8 +436,8 @@ public sealed class QuietHome : NUIApplication
  int SclY(int y) => (int)Math.Round(y * ScaleY);
  float SclF(float pt) => (float)Math.Round(pt * ScaleFont);
 
- View Add(View v){scene.Add(v);if(pageContainer!=null)pageContainer.Add(v);else Window.Default.Add(v);return v;}
- View AddWindow(View v){scene.Add(v);Window.Default.Add(v);return v;}
+ View Add(View v){scene.Add(v);if(pageContainer!=null)pageContainer.Add(v);else Window.Instance.Add(v);return v;}
+ View AddWindow(View v){scene.Add(v);Window.Instance.Add(v);return v;}
  View Panel(int x,int y,int w,int h,Color color,int radius=18){return Add(new View{Position2D=new Position2D(x,y),Size2D=new Size2D(w,h),BackgroundColor=color,CornerRadius=new Vector4(radius,radius,radius,radius)});}
  TextLabel Text(string text,int x,int y,int w,int h,float size,Color color,string face="Medium")
  {return (TextLabel)Add(Label(text,x,y,w,h,size,color,face));}
@@ -338,9 +453,9 @@ public sealed class QuietHome : NUIApplication
   if(focusAnimation!=null){focusAnimation.Stop();focusAnimation.Dispose();focusAnimation=null;}
   if(pageAnimation!=null){pageAnimation.Stop();pageAnimation.Dispose();pageAnimation=null;}
   ParkArtwork();pageArtworkCold=0;
-  foreach(var v in scene){Window.Default.Remove(v);v.Dispose();}scene.Clear();slots.Clear();
+  foreach(var v in scene){Window.Instance.Remove(v);v.Dispose();}scene.Clear();slots.Clear();
   pageContainer=null;
-  Window.Default.BackgroundColor=bg;
+  Window.Instance.BackgroundColor=bg;
   AddWindow(new ImageView{ResourceUrl=Root+(darkMode?"free-background-dark.svg":"free-background.svg"),Size2D=new Size2D(ScreenWidth,ScreenHeight)});
   
   tabs=new TextLabel[3];
@@ -367,7 +482,7 @@ public sealed class QuietHome : NUIApplication
    PositionUsesPivotPoint=true,
    BackgroundColor=new Color(0,0,0,0)
   };
-  Window.Default.Add(pageContainer);
+  Window.Instance.Add(pageContainer);
   scene.Add(pageContainer);
 
   string pageTitle=page==0?T("home"):page==1?T("your_apps"):T("quick_settings");
@@ -375,20 +490,18 @@ public sealed class QuietHome : NUIApplication
   var title=TextWindow(pageTitle,SclX(76),SclY(55),SclX(1350),SclY(100),SclF(76),ink,"Display");
 
   if(page==0){
-   string heroAsset=GetHeroAsset(0);
-   var hero=Feature(hdmiNames[0],"hdmi:13",GetHdmiDesc(0),heroAsset,SclX(80),SclY(262),SclX(1040),SclY(442),"hero");
-   hero.Card.Add(Label(hdmiNames[0].ToUpperInvariant(),SclX(44),SclY(52),SclX(550),SclY(40),SclF(24),new Color(.86f,.91f,1,1),"Semibold"));
-   hero.Card.Add(Label(T("lets_play"),SclX(40),SclY(124),SclX(560),SclY(100),SclF(72),white,"Display"));
-   hero.Card.Add(Label($"{T("switch_to")} HDMI 1",SclX(46),SclY(246),SclX(440),SclY(48),SclF(30),new Color(.88f,.93f,1,1)));
-   Feature(hdmiNames[1],"hdmi:14",GetHdmiDesc(1),"feature-switch.png",SclX(1160),SclY(262),SclX(320),SclY(442),"portrait");
-   Feature(hdmiNames[2],"hdmi:15",GetHdmiDesc(2),"feature-hdmi.svg",SclX(1520),SclY(262),SclX(320),SclY(442),"portrait");
+   // Einziges angeschlossenes Geraet: Amazon Fire TV Stick an HDMI 2 (per CEC ermittelt).
+   var hero=Feature(hdmiNames[1],"hdmi:14",GetHdmiDesc(1),"feature-firetv-hero.svg",SclX(80),SclY(262),SclX(1760),SclY(442),"hero");
+   hero.Card.Add(Label(hdmiNames[1].ToUpperInvariant(),SclX(44),SclY(52),SclX(700),SclY(40),SclF(24),new Color(.86f,.91f,1,1),"Semibold"));
+   hero.Card.Add(Label("Ready to stream.",SclX(40),SclY(124),SclX(900),SclY(100),SclF(72),white,"Display"));
+   hero.Card.Add(Label($"{T("switch_to")} HDMI 2",SclX(46),SclY(246),SclX(500),SclY(48),SclF(30),new Color(.88f,.93f,1,1)));
    Add(new ImageView{ResourceUrl=Root+(darkMode?"glass-shelf-dark.svg":"glass-shelf.svg"),Position2D=new Position2D(0,SclY(784)),Size2D=new Size2D(ScreenWidth,SclY(280))});
    Dock("Netflix","app:org.tizen.netflix-app","netflix",0);
    Dock("YouTube","app:9Ur5IzDKqV.TizenYouTube","youtube",1);
-   Dock("Crunchyroll","app:OGLLvqej7u.CrunchyrollWebApp","crunchyroll",2);
-   Dock("HBO Max","app:5b8c3eb16b.BeamCTVDev","hbomax",3);
-   Dock("Disney+","app:MCmYXNxgcu.DisneyPlus","disney",4);
-   Dock("Apple Music","app:org.tizen.apple.apple-music","apple-music",5);
+   Dock("Prime Video","app:org.tizen.primevideo","lib-prime",2);
+   Dock("Disney+","app:fiZNCxMSEA.hotstar","disney",3);
+   Dock("Apple TV","app:com.samsung.tv.aria-video","lib-appletv",4);
+   Dock("Spotify","app:rJeHak5zRg.Spotify","lib-spotify",5);
   }else if(page==1){
    BuildLibrary();
   }else{
@@ -525,17 +638,11 @@ public sealed class QuietHome : NUIApplication
  void PreloadArtwork()
  {
   artworkPreloadRoot=new View{Size2D=new Size2D(ScreenWidth,ScreenHeight),Opacity=0};
-  Window.Default.Add(artworkPreloadRoot);
-  var preloadedHeroes=new HashSet<string>();
-  foreach(var pr in HdmiPresets){
-   if(preloadedHeroes.Add(pr.heroAsset))
-    PreloadFeature(pr.heroAsset,SclX(1040),SclY(442));
-  }
-  PreloadFeature("feature-switch.png",SclX(320),SclY(442));
-  PreloadFeature("feature-hdmi.svg",SclX(320),SclY(442));
+  Window.Instance.Add(artworkPreloadRoot);
+  PreloadFeature("feature-firetv-hero.svg",SclX(1760),SclY(442));
   string[] quickIcons={"volume","brightness","game","sleep","mute","controller","network","settings"};
   foreach(var icon in quickIcons){
-   var img=new ImageView{ResourceUrl=Root+"quick-"+icon+".png",Size2D=new Size2D(SclX(410),SclY(286)),DesiredWidth=SclX(820),DesiredHeight=SclY(572),SamplingMode=SamplingModeType.BoxThenLanczos,ReleasePolicy=ReleasePolicyType.Never,CornerRadius=new Vector4(SclX(24),SclX(24),SclX(24),SclX(24))};
+   var img=new ImageView{ResourceUrl=Root+"quick-"+icon+".png",Size2D=new Size2D(SclX(410),SclY(286)),DesiredWidth=SclX(820),DesiredHeight=SclY(572),ReleasePolicy=ReleasePolicyType.Never,CornerRadius=new Vector4(SclX(24),SclX(24),SclX(24),SclX(24))};
    quickCache[icon]=img;
    artworkPreloadRoot.Add(img);
   }
@@ -555,14 +662,15 @@ public sealed class QuietHome : NUIApplication
   var image=new ImageView{
    Position2D=new Position2D((w-iw)/2,(h-ih)/2),Size2D=new Size2D(iw,ih),
    FittingMode=cover?FittingModeType.ScaleToFill:FittingModeType.ShrinkToFit,
-   SamplingMode=SamplingModeType.BoxThenLanczos,
    DesiredWidth=(int)Math.Ceiling(iw*2/cropWidth),DesiredHeight=(int)Math.Ceiling(ih*2/cropHeight),
    ReleasePolicy=ReleasePolicyType.Destroyed,CornerRadius=new Vector4(SclX(24),SclX(24),SclX(24),SclX(24))};
   if(crop!=null)image.PixelArea=new RelativeVector4(crop[0],crop[1],crop[2],crop[3]);
   cached=new CachedArtwork{Image=image,Parent=artworkPreloadRoot};
   artworkCache.Add(key,cached);artworkViewsCreated++;
   image.ResourceReady+=(s,e)=>{artworkReadyCount++;WriteState("artwork_ready");};
-  artworkPreloadRoot.Add(image);image.ResourceUrl=Root+app.Asset;
+  string _assetUrl=Root+app.Asset;
+   try{string _assetDisk=System.IO.Path.Combine("/opt/usr/apps/com.samsung.tv.weather-viewer/res/quiet-home",(app.Asset??"").TrimStart('/','\\'));if(!System.IO.File.Exists(_assetDisk)){int _h=Math.Abs((app.Id??app.Name??"").GetHashCode())%11;string _ph="/opt/usr/apps/com.samsung.tv.weather-viewer/res/quiet-home/placeholders/card-"+_h+".svg";if(System.IO.File.Exists(_ph))_assetUrl="file://"+_ph;}}catch{}
+   artworkPreloadRoot.Add(image);image.ResourceUrl=_assetUrl;
   return cached;
  }
 
@@ -570,7 +678,7 @@ public sealed class QuietHome : NUIApplication
  {
   string key=asset+"@"+w+"x"+h;
   if(!featureCache.ContainsKey(key)){
-   var img=new ImageView{ResourceUrl=Root+asset,Size2D=new Size2D(w,h),DesiredWidth=w*2,DesiredHeight=h*2,SamplingMode=SamplingModeType.BoxThenLanczos,ReleasePolicy=ReleasePolicyType.Never,CornerRadius=new Vector4(SclX(28),SclX(28),SclX(28),SclX(28))};
+   var img=new ImageView{ResourceUrl=Root+asset,Size2D=new Size2D(w,h),DesiredWidth=w*2,DesiredHeight=h*2,ReleasePolicy=ReleasePolicyType.Never,CornerRadius=new Vector4(SclX(28),SclX(28),SclX(28),SclX(28))};
    featureCache[key]=img;
    artworkPreloadRoot.Add(img);
   }
@@ -615,7 +723,7 @@ public sealed class QuietHome : NUIApplication
   var card=Panel(x+w/2,y+h/2,w,h,new Color(0,0,0,0),SclX(28));card.PivotPoint=new Position(.5f,.5f,.5f);card.PositionUsesPivotPoint=true;
   string key=asset+"@"+w+"x"+h;
   if(!featureCache.TryGetValue(key,out var img)){
-   img=new ImageView{ResourceUrl=Root+asset,Size2D=new Size2D(w,h),FittingMode=FittingModeType.ScaleToFill,SamplingMode=SamplingModeType.BoxThenLanczos};
+   img=new ImageView{ResourceUrl=Root+asset,Size2D=new Size2D(w,h),FittingMode=FittingModeType.ScaleToFill};
    featureCache[key]=img;
   }else{
    if(img.GetParent()!=null)img.GetParent().Remove(img);
@@ -640,7 +748,7 @@ public sealed class QuietHome : NUIApplication
   string dockSvg=Root+"free-dock-"+asset+".svg";
   string dockPng=Root+"free-dock-"+asset+".png";
   if(File.Exists(dockPng)){
-   card.Add(new ImageView{ResourceUrl=dockPng,Size2D=new Size2D(dockW,dockH),FittingMode=FittingModeType.ScaleToFill,SamplingMode=SamplingModeType.BoxThenLanczos});
+   card.Add(new ImageView{ResourceUrl=dockPng,Size2D=new Size2D(dockW,dockH),FittingMode=FittingModeType.ScaleToFill});
   }else if(File.Exists(dockSvg)){
    card.Add(new ImageView{ResourceUrl=dockSvg,Size2D=new Size2D(dockW,dockH)});
   }else{
@@ -659,7 +767,7 @@ public sealed class QuietHome : NUIApplication
   int x=SclX(80)+col*SclX(450),y=SclY(262)+row*SclY(332);
   var card=Panel(x+w/2,y+h/2,w,h,new Color(0,0,0,0),SclX(24));card.PivotPoint=new Position(.5f,.5f,.5f);card.PositionUsesPivotPoint=true;
   if(!quickCache.TryGetValue(icon,out var tileImg)){
-   tileImg=new ImageView{ResourceUrl=Root+"quick-"+icon+".png",Size2D=new Size2D(w,h),DesiredWidth=820,DesiredHeight=572,SamplingMode=SamplingModeType.BoxThenLanczos,ReleasePolicy=ReleasePolicyType.Never,CornerRadius=new Vector4(SclX(24),SclX(24),SclX(24),SclX(24))};
+   tileImg=new ImageView{ResourceUrl=Root+"quick-"+icon+".png",Size2D=new Size2D(w,h),DesiredWidth=820,DesiredHeight=572,ReleasePolicy=ReleasePolicyType.Never,CornerRadius=new Vector4(SclX(24),SclX(24),SclX(24),SclX(24))};
    quickCache[icon]=tileImg;
   }else{
    if(tileImg.GetParent()!=null)tileImg.GetParent().Remove(tileImg);
@@ -797,6 +905,7 @@ public sealed class QuietHome : NUIApplication
   if(e.Key==null)return;
   string k=e.Key.KeyPressedName;
   var state=e.Key.State;
+  if(state==Key.StateType.Down)RestartAutoReturn();
 
   if(debugOverlay!=null){
    if(state==Key.StateType.Down&&(k=="XF86Back"||k=="Back"||k=="Escape"||k=="Return"||k=="KP_Enter"||k=="XF86Info"||k=="Info"||k=="d"||k=="D"||k=="0"||k=="MediaPlayPause"||k=="Play")){
@@ -1106,7 +1215,7 @@ public sealed class QuietHome : NUIApplication
    modalRowValues[i]=val;
   }
 
-  Window.Default.Add(modalOverlay);
+  Window.Instance.Add(modalOverlay);
   modalOverlay.RaiseToTop();
   UpdateModalRowHighlights();
  }
@@ -1211,7 +1320,7 @@ public sealed class QuietHome : NUIApplication
  void CloseLauncherSettings()
  {
   if(modalOverlay!=null){
-   Window.Default.Remove(modalOverlay);
+   Window.Instance.Remove(modalOverlay);
    modalOverlay.Dispose();
    modalOverlay=null;
   }
@@ -1286,7 +1395,7 @@ public sealed class QuietHome : NUIApplication
  {
   if (debugOverlay != null)
   {
-   Window.Default.Remove(debugOverlay);
+   Window.Instance.Remove(debugOverlay);
    debugOverlay.Dispose();
    debugOverlay = null;
    return;
@@ -1320,7 +1429,7 @@ public sealed class QuietHome : NUIApplication
   });
 
   box.Add(new TextLabel {
-   Text = "Atras (Back) o Aceptar para cerrar * Volcado guardado en /tmp/quiet-home-debuglog.txt",
+   Text = "Back or OK to close * Dump saved to /tmp/quiet-home-debuglog.txt",
    Position2D = new Position2D(SclX(40), SclY(72)),
    Size2D = new Size2D(SclX(1480), SclY(30)),
    PixelSize = SclF(18),
@@ -1348,7 +1457,7 @@ public sealed class QuietHome : NUIApplication
    });
   }
 
-  Window.Default.Add(debugOverlay);
+  Window.Instance.Add(debugOverlay);
   debugOverlay.RaiseToTop();
  }
 

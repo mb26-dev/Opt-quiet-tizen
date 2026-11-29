@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Runtime.InteropServices;
 
 /// <summary>
@@ -510,3 +510,4 @@ public static class NativeCapabilities
 #endif
     }
 }
+

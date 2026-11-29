@@ -1,6 +1,6 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
  <PropertyGroup>
-  <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework>
+  <OutputType>Exe</OutputType><TargetFramework>netcoreapp3.1</TargetFramework>
   <AssemblyName Condition="'$(LAUNCHER_ASSEMBLY_NAME)' == ''">CinemaGraphApp</AssemblyName>
   <AssemblyName Condition="'$(LAUNCHER_ASSEMBLY_NAME)' != ''">$(LAUNCHER_ASSEMBLY_NAME)</AssemblyName>
   <DefineConstants Condition="'$(VARIANT)' == 'Lite'">$(DefineConstants);UNPRIVILEGED_LITE</DefineConstants>
@@ -20,3 +20,4 @@
   <Reference Include="Tizen"><HintPath>$(TV_FRAMEWORK_DIR)/Tizen.dll</HintPath><Private>false</Private></Reference>
  </ItemGroup>
 </Project>
+
